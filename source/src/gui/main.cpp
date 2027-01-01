@@ -17,6 +17,8 @@ HINSTANCE g_instance;
 HFONT g_uiFont;
 static int g_dpi = 96;
 int S(int v) { return MulDiv(v, g_dpi, 96); }
+std::vector<BaseSize> g_base;
+bool g_dirty = true;
 
 namespace {
 
@@ -34,20 +36,25 @@ enum Id {
     // preview page
     IDC_PV_SIZE, IDC_PV_TEXTMODE, IDC_PV_TEXMODE, IDC_PV_PAGE, IDC_PV_ZOOM, IDC_PV_BOXES, IDC_PV_BG, IDC_PV_SAMPLE,
     IDC_CANVAS, IDC_PV_INFO,
+    // the ids of the DAT editor page are in app.h
     // menu
-    IDM_OPEN = 500, IDM_SAVE, IDM_EXIT, IDM_HELP, IDM_ABOUT,
+    IDM_OPEN = 500, IDM_SAVE, IDM_OPEN_DAT, IDM_EXIT, IDM_HELP, IDM_ABOUT,
     IDM_LANG0 = 600  // + fc::Lang
 };
 
-HWND g_main, g_tabs, g_page[3], g_tooltip;
+const int kPages = 4;
+HWND g_main, g_tabs, g_page[kPages], g_tooltip;
 bool g_filling = false;  // controls are being set from code
-bool g_dirty = true;     // preview is out of date
 int g_tab = 0;
 std::wstring g_logText;
 
-// ---------------------------------------------------------------- small helpers
 std::wstring W(const std::string& s) { return fc::widen(s); }
 std::string U(const std::wstring& s) { return fc::narrow(s); }
+
+}  // namespace
+
+// ---------------------------------------------------------------- small helpers
+namespace ui {
 
 HWND find(int id) {
     for (HWND page : g_page)
@@ -77,23 +84,23 @@ int combo(int id) { return (int)SendMessageW(find(id), CB_GETCURSEL, 0, 0); }
 void select(int id, int i) { SendMessageW(find(id), CB_SETCURSEL, i, 0); }
 void add(int id, const wchar_t* s) { SendMessageW(find(id), CB_ADDSTRING, 0, (LPARAM)s); }
 
-HWND make(HWND parent, const wchar_t* cls, const wchar_t* title, DWORD style, int x, int y, int w, int h, int id = 0, DWORD ex = 0) {
+HWND make(HWND parent, const wchar_t* cls, const wchar_t* title, DWORD style, int x, int y, int w, int h, int id, DWORD ex) {
     HWND c = CreateWindowExW(ex, cls, title, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), parent, (HMENU)(INT_PTR)id,
                              g_instance, nullptr);
     SendMessageW(c, WM_SETFONT, (WPARAM)g_uiFont, FALSE);
     return c;
 }
 
-HWND label(HWND p, const wchar_t* s, int x, int y, int w, int id = 0) { return make(p, L"STATIC", s, SS_NOPREFIX, x, y, w, 18, id); }
+HWND label(HWND p, const wchar_t* s, int x, int y, int w, int id) { return make(p, L"STATIC", s, SS_NOPREFIX, x, y, w, 18, id); }
 HWND group(HWND p, const wchar_t* s, int x, int y, int w, int h) { return make(p, L"BUTTON", s, BS_GROUPBOX, x, y, w, h); }
 HWND button(HWND p, const wchar_t* s, int x, int y, int w, int id) { return make(p, L"BUTTON", s, WS_TABSTOP, x, y, w, 26, id); }
 HWND checkbox(HWND p, const wchar_t* s, int x, int y, int w, int id) {
     return make(p, L"BUTTON", s, BS_AUTOCHECKBOX | WS_TABSTOP, x, y, w, 22, id);
 }
-HWND edit(HWND p, int x, int y, int w, int id, DWORD style = 0) {
+HWND edit(HWND p, int x, int y, int w, int id, DWORD style) {
     return make(p, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP | style, x, y, w, 23, id, WS_EX_CLIENTEDGE);
 }
-HWND dropdown(HWND p, int x, int y, int w, int id, DWORD style = CBS_DROPDOWNLIST) {
+HWND dropdown(HWND p, int x, int y, int w, int id, DWORD style) {
     return make(p, L"COMBOBOX", L"", style | WS_VSCROLL | WS_TABSTOP, x, y, w, 300, id);
 }
 
@@ -120,11 +127,11 @@ void logLine(fc::Level level, const std::string& s) {
     SendMessageW(h, EM_SCROLLCARET, 0, 0);
 }
 
-void message(const std::wstring& s, UINT icon = MB_ICONINFORMATION) { MessageBoxW(g_main, s.c_str(), L"D3 Font Studio", MB_OK | icon); }
+void message(const std::wstring& s, UINT icon) { MessageBoxW(g_main, s.c_str(), L"D3 Font Studio", MB_OK | icon); }
 
 // ---------------------------------------------------------------- file dialogs
 // "name\0pattern\0" pairs for the file dialogs; the terminating zero is the one of the string itself.
-std::wstring fileFilter(const wchar_t* name, const wchar_t* pattern, bool all = true) {
+std::wstring fileFilter(const wchar_t* name, const wchar_t* pattern, bool all) {
     std::wstring f = name;
     f += L'\0';
     f += pattern;
@@ -155,6 +162,12 @@ bool fileDialog(bool save, const wchar_t* filter, const wchar_t* extension, std:
     path = buf;
     return true;
 }
+
+}  // namespace ui
+
+using namespace ui;
+
+namespace {
 
 int CALLBACK selectStartFolder(HWND h, UINT msg, LPARAM, LPARAM data) {
     if (msg == BFFM_INITIALIZED) SendMessageW(h, BFFM_SETSELECTIONW, TRUE, data);
@@ -216,7 +229,8 @@ bool isCustomMap() {
 
 bool isPrintable(int uni) { return uni >= 32 && !(uni >= 127 && uni < 160); }
 
-std::wstring charText(int uni) {
+}  // namespace
+std::wstring ui::charText(int uni) {
     std::wstring s;
     if (!isPrintable(uni)) return s;
     if (uni < 0x10000) s += (wchar_t)uni;
@@ -224,11 +238,12 @@ std::wstring charText(int uni) {
     return s;
 }
 
-std::wstring hexText(int uni) {
+std::wstring ui::hexText(int uni) {
     wchar_t buf[16] = L"";
     if (uni >= 0) swprintf(buf, 16, L"%04X", uni);
     return buf;
 }
+namespace {
 
 std::wstring quoted(const std::wstring& s) { return L"\"" + s + L"\""; }
 
@@ -236,6 +251,11 @@ std::wstring mapSavePath() {
     std::wstring folder = W(g_state.out.folder);
     if (!folder.empty() && folder.back() != L'\\' && folder.back() != L'/') folder += L'\\';
     return folder + W(title().empty() ? std::string("custom") : title()) + L".map";
+}
+
+std::wstring metricsSavePath() {
+    std::wstring path = mapSavePath();
+    return path.substr(0, path.size() - 4) + L".metrics";
 }
 
 std::wstring commandLine() {
@@ -263,6 +283,7 @@ std::wstring commandLine() {
     if (o.engineScale && !sizes.empty() && sizes.back() != 48) c += L" -engineScale";
     if (o.legacyPadding) c += L" -legacyXOffset";
     if (o.lightHinting) c += L" -lightHinting";
+    if (fc::anyTweak(g_state.tweaks)) c += L" -metrics " + quoted(metricsSavePath());
     if (!out.folder.empty()) c += L" -out " + quoted(W(out.folder));
     if (out.modLayout) c += L" -modLayout " + W(out.language);
     return c;
@@ -352,6 +373,7 @@ void fillControls() {
     setText(IDC_NAME, W(o.name));
     select(IDC_CODEPAGE, codePageIndex(g_state.codepage));
     select(IDC_CODEPAGE2, codePageIndex(g_state.codepage));
+    select(IDC_ED_CODEPAGE, codePageIndex(g_state.codepage));
     setText(IDC_FOLDER, W(out.folder));
     check(IDC_PLAIN, !out.modLayout);
     check(IDC_MOD, out.modLayout);
@@ -378,6 +400,7 @@ void fillControls() {
     setText(IDC_STARTNUM, std::to_wstring(o.startFileNumber));
     setText(IDC_PLACEAT, W(o.placeAtPath));
     setText(IDC_PV_SAMPLE, g_state.sample);
+    setText(IDC_ED_SAMPLE, g_state.sample);
     g_filling = false;
 }
 
@@ -458,6 +481,7 @@ std::string serialise() {
     num("ddsFormat", (int)out.ddsFormat);
     if (g_langChosen) line("uiLang", kLangCodes[(int)fc::g_lang]);
     num("light", o.lightHinting);
+    for (const std::string& metric : fc::tweakLines(g_state.tweaks)) line("metric", metric);
     std::wstring sample = g_state.sample;
     for (wchar_t& c : sample)
         if (c == L'\n') c = L'\x01';
@@ -477,6 +501,7 @@ bool loadSettings(const std::string& path, bool restoreLanguage = false) {
     fc::Output& out = g_state.out;
     bool custom = false;  // the file carries its own preview text
     size_t pos = 0;
+    g_state.tweaks.clear();
     while (pos < all.size()) {
         size_t end = all.find('\n', pos);
         if (end == std::string::npos) end = all.size();
@@ -522,6 +547,7 @@ bool loadSettings(const std::string& path, bool restoreLanguage = false) {
         else if (k == "dds") out.dds = n;
         else if (k == "ddsFormat") out.ddsFormat = (fc::DdsFormat)std::min(std::max(n, 0), 2);
         else if (k == "light") o.lightHinting = n;
+        else if (k == "metric") fc::readTweakLine(v, g_state.tweaks);
         else if (k == "uiLang") {
             for (int i = 0; i < fc::kLangCount && restoreLanguage; ++i)
                 if (v == kLangCodes[i]) {
@@ -575,6 +601,21 @@ void updatePreviewLists() {
     canvasRefresh(find(IDC_CANVAS));
 }
 
+}  // namespace
+
+void applyProjectTweaks() {
+    int keys[256];
+    fc::tweakKeys(g_state.opt.map, keys);
+    for (size_t i = 0; i < g_base.size() && i < g_preview.sizes.size(); ++i) {
+        fc::SizeResult& s = g_preview.sizes[i];
+        const auto t = g_state.tweaks.find(s.size);
+        fc::applyTweak(t == g_state.tweaks.end() ? fc::SizeTweak() : t->second, keys, g_base[i].glyphs, g_base[i].scale,
+                       s.glyphs, s.glyphScale);
+    }
+    setText(IDC_CMD, commandLine());  // it gets -metrics as soon as there is something to apply
+    canvasRefresh(find(IDC_CANVAS));
+}
+
 bool generateNow(bool interactive) {
     if (g_state.opt.fontPath.empty()) {
         if (interactive) message(T(L"Сначала выберите файл шрифта.", L"Choose a font file first."), MB_ICONWARNING);
@@ -599,9 +640,20 @@ bool generateNow(bool interactive) {
         if (interactive) message(W(lastError), MB_ICONERROR);
     }
     g_dirty = !ok;
+    g_base.assign(g_preview.sizes.size(), BaseSize());
+    for (size_t i = 0; i < g_base.size(); ++i) {
+        std::copy(std::begin(g_preview.sizes[i].glyphs), std::end(g_preview.sizes[i].glyphs), g_base[i].glyphs);
+        g_base[i].scale = g_preview.sizes[i].glyphScale;
+    }
+    applyProjectTweaks();
+    if (ok && fc::anyTweak(g_state.tweaks))
+        logLine(fc::Level::Info, fc::tr("Применены правки метрик из редактора DAT.", "The metric corrections from the DAT editor are applied."));
     updatePreviewLists();
+    editorRefresh();
     return ok;
 }
+
+namespace {
 
 void createFont() {
     if (g_state.out.folder.empty()) {
@@ -637,6 +689,12 @@ void createFont() {
         if (ok) logLine(fc::Level::Info, fc::tr("Таблица символов сохранена: ", "Character map saved: ") + fc::nativePath(path));
         else lastError = fc::tr("Не удалось сохранить таблицу символов: ", "Could not save the character map: ") + fc::nativePath(path);
     }
+    if (ok && fc::anyTweak(g_state.tweaks)) {
+        const std::string path = U(metricsSavePath());
+        ok = fc::saveTweaks(path, g_state.tweaks);
+        if (ok) logLine(fc::Level::Info, fc::tr("Записан ", "Wrote ") + fc::nativePath(path));
+        else lastError = fc::tr("Не удалось записать файл: ", "Cannot write file: ") + fc::nativePath(path);
+    }
     SetCursor(old);
     if (!ok) {
         message(W(lastError), MB_ICONERROR);
@@ -649,12 +707,19 @@ void createFont() {
 }
 
 void openFont(const std::wstring& path) {
+    // corrections made for one font rarely suit another one
+    if (fc::anyTweak(g_state.tweaks) && U(path) != g_state.opt.fontPath &&
+        MessageBoxW(g_main,
+                    T(L"Сбросить правки метрик, сделанные в редакторе DAT для прежнего шрифта?",
+                      L"Discard the metric corrections made in the DAT editor for the previous font?"),
+                    L"D3 Font Studio", MB_YESNO | MB_ICONQUESTION) == IDYES)
+        g_state.tweaks.clear();
     g_state.opt.fontPath = U(path);
     loadFontFile();
     setText(IDC_FONT, path);
     changed();
     updateCell();
-    if (g_tab == 2) generateNow(false);
+    if (g_tab == 2 || g_tab == 3) generateNow(false);
 }
 
 void loadMapFile(const std::wstring& path) {
@@ -705,10 +770,16 @@ void nameFromDat() {
     changed();
 }
 
+void showTab(int index);
+
 void openAny(const std::wstring& path) {
     std::wstring ext = path.size() > 4 ? path.substr(path.rfind(L'.') == std::wstring::npos ? path.size() : path.rfind(L'.')) : L"";
     for (wchar_t& c : ext) c = towlower(c);
-    if (ext == L".dat") usePlaceAt(path);
+    // a DAT dropped on the settings page is the placeAt file, anywhere else it is opened in the editor
+    if (ext == L".dat") {
+        if (g_tab == 0 && IsWindowVisible(g_main)) usePlaceAt(path);
+        else if (editorOpen(path)) showTab(3);
+    }
     else if (ext == L".map" || ext == L".txt") loadMapFile(path);
     else if (ext == L".d3font") {
         if (loadSettings(U(path))) {
@@ -716,6 +787,7 @@ void openAny(const std::wstring& path) {
             fillControls();
             changed();
             updateCell();
+            if (g_tab == 3) editorShown();
         }
     } else openFont(path);
 }
@@ -860,6 +932,7 @@ void addTooltips() {
                         L"-startFileNumber: number of the first texture, used to supplement an existing font."));
     tip(IDC_PLACEAT, T(L"-placeAt (экспериментально): взять положение символов из готового DAT. Только один размер; обычно вместе с hirez.",
                        L"-placeAt (experimental): take glyph positions from an existing DAT. One size only; usually with hirez."));
+    editorTooltips();
 }
 
 void fillLists() {
@@ -868,6 +941,7 @@ void fillLists() {
     for (int i = 0; i < n; ++i) {
         add(IDC_CODEPAGE, T(pages[i].nameRu, pages[i].nameEn));
         add(IDC_CODEPAGE2, T(pages[i].nameRu, pages[i].nameEn));
+        add(IDC_ED_CODEPAGE, T(pages[i].nameRu, pages[i].nameEn));
     }
     for (const wchar_t* l : {L"english", L"russian", L"polish", L"czech", L"hungarian", L"french", L"german", L"italian", L"spanish"})
         add(IDC_LANG, l);
@@ -896,6 +970,7 @@ void fillLists() {
     check(IDC_PV_BOXES, g_canvas.boxes);
     select(IDC_PV_ZOOM, g_canvas.zoom - 1);
     select(IDC_PV_BG, g_canvas.background);
+    editorFillLists();
 }
 
 void layout() {
@@ -940,6 +1015,8 @@ void layout() {
     move(find(IDC_CANVAS), S(10), S(102), pw - S(20), std::max(ph - S(128), S(60)));
     move(find(IDC_PV_INFO), S(10), ph - S(22), pw - S(20), S(18));
 
+    layoutEditorPage(pw, ph);
+
     // moved controls must be repainted as a whole, otherwise stale pieces remain after a resize
     RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
@@ -947,9 +1024,10 @@ void layout() {
 void showTab(int index) {
     g_tab = index;
     TabCtrl_SetCurSel(g_tabs, index);
-    for (int i = 0; i < 3; ++i) ShowWindow(g_page[i], i == index ? SW_SHOW : SW_HIDE);
+    for (int i = 0; i < kPages; ++i) ShowWindow(g_page[i], i == index ? SW_SHOW : SW_HIDE);
     if (index == 1) updateCell();
     if (index == 2 && g_dirty) generateNow(false);
+    if (index == 3) editorShown();
 }
 
 LRESULT CALLBACK pageProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -957,7 +1035,8 @@ LRESULT CALLBACK pageProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_COMMAND:
         case WM_HSCROLL:
         case WM_GRID_SELECT:
-        case WM_CANVAS_HOVER: return SendMessageW(g_main, msg, wp, lp);
+        case WM_CANVAS_HOVER:
+        case WM_EDIT_SELECT: return SendMessageW(g_main, msg, wp, lp);
         case WM_CTLCOLORSTATIC:
         case WM_CTLCOLORBTN:
             SetBkMode((HDC)wp, TRANSPARENT);
@@ -970,6 +1049,8 @@ void buildMenu() {
     HMENU bar = CreateMenu(), file = CreatePopupMenu(), language = CreatePopupMenu(), help = CreatePopupMenu();
     AppendMenuW(file, MF_STRING, IDM_OPEN, T(L"Открыть настройки…", L"Open settings…"));
     AppendMenuW(file, MF_STRING, IDM_SAVE, T(L"Сохранить настройки…", L"Save settings…"));
+    AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(file, MF_STRING, IDM_OPEN_DAT, T(L"Открыть DAT в редакторе…", L"Open a DAT in the editor…"));
     AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(file, MF_STRING, IDM_EXIT, T(L"Выход", L"Exit"));
     for (int i = 0; i < fc::kLangCount; ++i)
@@ -998,15 +1079,15 @@ void buildUi() {
     SendMessageW(g_tooltip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 30000);
 
     g_tabs = make(g_main, WC_TABCONTROLW, L"", WS_TABSTOP | WS_CLIPSIBLINGS, 0, 0, 10, 10, IDC_TABS);
-    const wchar_t* names[3] = {T(L"Шрифт и параметры", L"Font and options"), T(L"Таблица символов", L"Character table"),
-                               T(L"Предпросмотр", L"Preview")};
-    for (int i = 0; i < 3; ++i) {
+    const wchar_t* names[kPages] = {T(L"Шрифт и параметры", L"Font and options"), T(L"Таблица символов", L"Character table"),
+                                    T(L"Предпросмотр", L"Preview"), T(L"Редактор DAT", L"DAT editor")};
+    for (int i = 0; i < kPages; ++i) {
         TCITEMW item = {};
         item.mask = TCIF_TEXT;
         item.pszText = const_cast<wchar_t*>(names[i]);
         SendMessageW(g_tabs, TCM_INSERTITEMW, i, (LPARAM)&item);
     }
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < kPages; ++i) {
         g_page[i] = CreateWindowExW(WS_EX_CONTROLPARENT, L"D3FontPage", L"", WS_CHILD, 0, 0, 10, 10, g_main, nullptr,
                                     g_instance, nullptr);
         SetWindowPos(g_page[i], HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
@@ -1014,6 +1095,7 @@ void buildUi() {
     buildSettingsPage(g_page[0]);
     buildTablePage(g_page[1]);
     buildPreviewPage(g_page[2]);
+    buildEditorPage(g_page[3]);
 
     make(g_main, L"EDIT", L"", ES_AUTOHSCROLL | ES_READONLY | WS_TABSTOP, 0, 0, 10, 10, IDC_CMD, WS_EX_CLIENTEDGE);
     make(g_main, L"BUTTON", T(L"Копировать", L"Copy"), WS_TABSTOP, 0, 0, 10, 10, IDC_COPY);
@@ -1029,6 +1111,7 @@ void buildUi() {
     layout();
     showTab(g_tab);
     updatePreviewLists();
+    editorRefresh();
     updateInfo();
     updateCell();
 }
@@ -1043,6 +1126,7 @@ void applyCell(int uni) {
 
 void onCommand(int id, int event) {
     if (g_filling) return;
+    if (editorCommand(id, event)) return;
     fc::Options& o = g_state.opt;
     fc::Output& out = g_state.out;
     const bool clicked = event == BN_CLICKED, edited = event == EN_CHANGE, picked = event == CBN_SELCHANGE;
@@ -1070,6 +1154,7 @@ void onCommand(int id, int event) {
             break;
         case IDC_CODEPAGE:
         case IDC_CODEPAGE2:
+        case IDC_ED_CODEPAGE:
             if (picked) {
                 int n;
                 const fc::CodePage* pages = fc::codePages(n);
@@ -1086,6 +1171,7 @@ void onCommand(int id, int event) {
                 fillControls();
                 changed();
                 updateCell();
+                if (g_tab == 3) editorShown();
             }
             break;
         case IDC_FOLDER:
@@ -1293,9 +1379,12 @@ void onCommand(int id, int event) {
             canvasRefresh(find(IDC_CANVAS));
             break;
         case IDC_PV_SAMPLE:
+        case IDC_ED_SAMPLE:  // the same text on both pages
             if (edited) {
                 g_state.sample = text(id);
+                setText(id == IDC_PV_SAMPLE ? (int)IDC_ED_SAMPLE : (int)IDC_PV_SAMPLE, g_state.sample);
                 canvasRefresh(find(IDC_CANVAS));
+                canvasRefresh(find(IDC_ED_CANVAS));
             }
             break;
 
@@ -1335,6 +1424,8 @@ void onCommand(int id, int event) {
                 }
                 loadFontFile();
                 g_dirty = true;
+                g_preview = fc::Result();
+                g_base.clear();
                 buildUi();
             }
             break;
@@ -1345,7 +1436,12 @@ void onCommand(int id, int event) {
                 message(T(L"Не удалось сохранить файл.", L"Could not save the file."), MB_ICONERROR);
             break;
         }
-        case IDM_EXIT: DestroyWindow(g_main); break;
+        case IDM_OPEN_DAT: {
+            std::wstring path;
+            if (fileDialog(false, fileFilter(L"fontImage_*.dat", L"*.dat").c_str(), L"dat", path) && editorOpen(path)) showTab(3);
+            break;
+        }
+        case IDM_EXIT: SendMessageW(g_main, WM_CLOSE, 0, 0); break;
         case IDM_LANG0:
         case IDM_LANG0 + 1:
         case IDM_LANG0 + 2:
@@ -1378,7 +1474,7 @@ void onCommand(int id, int event) {
                       L"Check the result in game: the preview follows the engine layout but not all of its effects."));
             break;
         case IDM_ABOUT:
-            message(L"D3 Font Studio 1.2\n\n"
+            message(L"D3 Font Studio 1.3\n\n"
                     L"ExportFontToDoom3 © Grant Davies, 2005\n"
                     L"ExportUnicodeFontToDoom3 v1.2 — Geep, The Dark Mod, 2025–2026\n"
                     L"License: GNU General Public License v3 or later (GPL-3.0-or-later); see LICENSE.\n\n"
@@ -1418,6 +1514,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             setText(IDC_PV_INFO, buf);
             return 0;
         }
+        case WM_EDIT_SELECT: editorRefresh(); return 0;
+        case WM_CLOSE:
+            if (editorMayDiscard()) DestroyWindow(hwnd);
+            return 0;
         case WM_SIZE:
             if (g_tabs && wp != SIZE_MINIMIZED) layout();
             return 0;
@@ -1488,7 +1588,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     wc.lpszClassName = L"D3FontStudio";
     RegisterClassW(&wc);
 
-    RECT r = {0, 0, S(1012), S(670)};
+    RECT r = {0, 0, S(1060), S(690)};
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, TRUE);
     g_main = CreateWindowExW(WS_EX_ACCEPTFILES, L"D3FontStudio", L"D3 Font Studio", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT,
                              CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, instance, nullptr);
@@ -1513,7 +1613,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         }
         wchar_t cls[32] = L"";
         GetClassNameW(msg.hwnd, cls, 32);
-        const bool wantsReturn = msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && msg.hwnd == find(IDC_PV_SAMPLE);
+        const bool wantsReturn = msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && (msg.hwnd == find(IDC_PV_SAMPLE) || msg.hwnd == find(IDC_ED_SAMPLE));
         if (!wantsReturn && msg.message == WM_KEYDOWN && msg.wParam == VK_TAB && IsDialogMessageW(g_main, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);

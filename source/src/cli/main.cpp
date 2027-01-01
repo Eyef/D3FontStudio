@@ -5,11 +5,12 @@
 // Public License, version 3 or any later version. See LICENSE for details.
 
 // Command line front end, compatible with ExportUnicodeFontToDoom3 v1.2.
+#include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
 
-#include "../core/fontcore.h"
+#include "../core/metrics.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -60,7 +61,8 @@ void usage() {
           "  -ddsFormat <dxt3|dxt5|rgba>  default dxt3, as in the game\n"
           "  -engineScale            glyphScale = 48/size (default: largest size/size)\n"
           "  -legacyXOffset          measure left offsets like the original tool\n"
-          "  -lightHinting           softer letters, truer to the shapes of the font");
+          "  -lightHinting           softer letters, truer to the shapes of the font\n"
+          "  -metrics <file>         apply the metric corrections made in the DAT editor");
 }
 
 std::string lowered(std::string s) {
@@ -73,6 +75,7 @@ int run(const std::vector<std::string>& args) {
     Output out;
     out.tga = false;
     bool haveMap = false, bad = false;
+    std::string metricsPath;
     const Log log = [](Level level, const std::string& s) {
         if (level == Level::Info) print(stdout, s);
         else print(stderr, (level == Level::Warning ? "WARNING: " : "ERROR: ") + s);
@@ -191,6 +194,8 @@ int run(const std::vector<std::string>& args) {
             opt.legacyPadding = true;
         } else if (key == "lighthinting") {
             opt.lightHinting = true;
+        } else if (key == "metrics") {
+            value(metricsPath);
         } else {
             print(stderr, "ERROR: unknown argument \"" + a + "\"");
             bad = true;
@@ -204,8 +209,20 @@ int run(const std::vector<std::string>& args) {
     }
     if (!out.tga && !out.dds) out.tga = true;
 
+    Tweaks tweaks;
+    if (!metricsPath.empty() && !loadTweaks(metricsPath, tweaks, log)) return -1;
+
     Result result;
     if (!generate(opt, result, log)) return -1;
+    int keys[256];
+    tweakKeys(opt.map, keys);
+    for (SizeResult& s : result.sizes) {
+        const auto t = tweaks.find(s.size);
+        if (t == tweaks.end()) continue;
+        GlyphDesc base[256];
+        std::copy(std::begin(s.glyphs), std::end(s.glyphs), base);
+        applyTweak(t->second, keys, base, s.glyphScale, s.glyphs, s.glyphScale);
+    }
     return writeResult(result, out, log) ? 0 : -1;
 }
 

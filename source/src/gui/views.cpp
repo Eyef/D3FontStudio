@@ -4,7 +4,7 @@
 // This file is part of D3 Font Studio, free software under the GNU General
 // Public License, version 3 or any later version. See LICENSE for details.
 
-// The two custom drawn views: the 16x16 character table and the preview canvas.
+// The custom drawn views: the 16x16 character table, the preview canvas and the two views of the DAT editor.
 #include <algorithm>
 #include <cmath>
 
@@ -13,6 +13,18 @@
 const wchar_t* const kGridClass = L"D3FontGrid";
 const wchar_t* const kCanvasClass = L"D3FontCanvas";
 CanvasSettings g_canvas;
+const wchar_t* const kEditGridClass = L"D3FontEditGrid";
+const wchar_t* const kEditCanvasClass = L"D3FontEditCanvas";
+EditView g_edit;
+EditSelection g_selection;
+bool g_ghost = false, g_guides = true;
+int g_editZoom = 1, g_editBackground = 0;
+
+int EditSelection::count() const {
+    int n = 0;
+    for (bool b : on) n += b;
+    return n;
+}
 
 namespace {
 
@@ -23,6 +35,7 @@ struct Surface {
     HGDIOBJ old = nullptr;
     uint32_t* pixels = nullptr;
     int w, h;
+    RECT clip = {0, 0, 1 << 30, 1 << 30};  // for blend()
 
     Surface(HDC ref, int width, int height) : w(std::max(width, 1)), h(std::max(height, 1)) {
         BITMAPINFO bi = {};
@@ -55,6 +68,7 @@ struct Surface {
     }
     void blend(int x, int y, uint32_t c, int alpha) {
         if (!pixels || x < 0 || y < 0 || x >= w || y >= h || alpha <= 0) return;
+        if (x < clip.left || y < clip.top || x >= clip.right || y >= clip.bottom) return;
         uint32_t& d = pixels[(size_t)y * w + x];
         uint32_t out = 0;
         for (int shift = 0; shift < 24; shift += 8) {
@@ -208,10 +222,10 @@ const fc::SizeResult* currentSize() {
     return &g_preview.sizes[i];
 }
 
-const fc::Page* pageFor(const fc::SizeResult& size, const std::string& shader) {
+const fc::Page* pageFor(const std::vector<fc::Page>& pages, const std::string& shader) {
     if (shader.size() <= 10) return nullptr;
     const std::string name = shader.substr(6, shader.size() - 10);
-    for (const fc::Page& p : size.pages)
+    for (const fc::Page& p : pages)
         if (p.name == name) return &p;
     return nullptr;
 }
@@ -240,64 +254,142 @@ void stretchGlyph(Surface& s, const fc::Page& page, double u0, double v0, double
     }
 }
 
-void background(Surface& s) {
-    const uint32_t flat = g_canvas.background == 1 ? 0xD8D2C4 : 0x202024;
+void background(Surface& s, int kind) {
+    const uint32_t flat = kind == 1 ? 0xD8D2C4 : 0x202024;
     s.fill(0, 0, s.w, s.h, flat);
-    if (g_canvas.background == 2) {
+    if (kind == 2) {
         const int q = S(8);
         for (int y = 0; y < s.h; y += q)
             for (int x = 0; x < s.w; x += q) s.fill(x, y, q, q, ((x / q + y / q) & 1) ? 0x808088 : 0x606068);
     }
 }
 
-uint32_t inkColour() { return g_canvas.background == 1 ? 0x141414 : 0xFFFFFF; }
+uint32_t inkColour(int kind) { return kind == 1 ? 0x141414 : 0xFFFFFF; }
 
-// Text laid out the way idDeviceContext::DrawText does it: top above the baseline, advance by xSkip.
-void drawSample(Surface& s, Canvas& c, const fc::SizeResult& size) {
-    const int z = g_canvas.zoom;
-    const int margin = S(12);
-    const int lineHeight = (size.size * 3 / 2 + 2) * z;
-    int penX = margin, baseline = margin + size.size * 5 / 4 * z, widest = 0;
-    bool unmapped = false;
+// Text laid out the way idDeviceContext::DrawText does it: the baseline of the first line is one line
+// height below the top of the window, every next line that height plus 5 units lower, each glyph is put
+// "top" above the baseline and the pen advances by xSkip. One unit is taken to be one font pixel.
+struct TextLayout {
+    const fc::GlyphDesc* glyphs = nullptr;
+    const std::vector<fc::Page>* pages = nullptr;
+    double zoom = 2;   // screen pixels per font pixel at the original glyphScale
+    double scale = 1;  // glyphScale relative to the original
+    int size = 12;
+    int background = 0;
+};
+
+// Byte codes of one line of the sample; -1 - unicode for characters that are not in the code page.
+std::vector<std::vector<int>> sampleLines(const fc::GlyphDesc* glyphs, int size, double z, int wrapWidth) {
+    std::vector<std::vector<int>> lines(1);
     const std::wstring& t = g_state.sample;
+    double width = 0;
+    size_t space = 0;  // glyphs of the current line up to and including its last space
     for (size_t i = 0; i < t.size(); ++i) {
         uint32_t uni = t[i];
         if (uni == L'\r') continue;
         if (uni == L'\n') {
-            penX = margin;
-            baseline += lineHeight;
+            lines.push_back({});
+            width = 0;
+            space = 0;
             continue;
         }
         if (uni >= 0xD800 && uni < 0xDC00 && i + 1 < t.size()) uni = 0x10000 + ((uni - 0xD800) << 10) + (t[++i] - 0xDC00);
         const int code = g_state.opt.map.byteFor(uni);
-        const int x = penX - c.scrollX;
-        if (code < 0) {  // not in the character table at all
-            const int w = size.size / 2 * z;
-            s.frame(x, baseline - w * 3 / 2 - c.scrollY, w, w * 3 / 2, 0xE04040);
-            penX += w + z;
-            unmapped = true;
-        } else {
-            const fc::GlyphDesc& g = size.glyphs[code];
-            const fc::Page* page = pageFor(size, g.shader);
-            const int y = baseline - g.top * z;
-            const int w = g.imageWidth * z, h = g.imageHeight * z;
-            if (page)
-                stretchGlyph(s, *page, g.s * page->width, g.t * page->height, g.s2 * page->width, g.t2 * page->height,
-                             x, y - c.scrollY, w, h, inkColour());
-            if (g_canvas.boxes && w > 0) s.frame(x, y - c.scrollY, w, h, 0x3C8CDC);
-            const int boxW = std::max(g.xSkip * z, 4);
-            c.boxes.push_back({{penX, baseline - size.size * z, penX + boxW, baseline + size.size * z / 3}, code});
-            penX += g.xSkip * z;
+        const int item = code >= 0 ? code : -1 - (int)uni;
+        const double missing = (int)(size / 2 * z) + z;  // the width of a red frame
+        const double advance = code >= 0 ? glyphs[code].xSkip * z : missing;
+        std::vector<int>& line = lines.back();
+        // the picture of a letter can be wider than its xSkip, it has to fit into the window as well
+        const double extent = code >= 0 ? std::max(advance, glyphs[code].imageWidth * z) : missing;
+        if (wrapWidth > 0 && width + extent > wrapWidth - 1 && !line.empty() && uni != L' ') {
+            std::vector<int> rest;
+            if (space > 0) {
+                rest.assign(line.begin() + space, line.end());
+                line.resize(space);
+            }
+            width = 0;
+            for (int k : rest) width += k >= 0 ? glyphs[k].xSkip * z : missing;
+            lines.push_back(rest);
+            space = 0;
         }
-        widest = std::max(widest, penX);
+        lines.back().push_back(item);
+        width += advance;
+        if (uni == L' ') space = lines.back().size();
     }
+    return lines;
+}
+
+void drawText(Surface& s, Canvas& c, const TextLayout& l, const std::vector<std::vector<int>>& lines, uint32_t colour,
+              bool main, bool guides) {
+    const double z = l.zoom * l.scale;
+    const int margin = S(12), top = S(22);
+    int maxHeight = 0;
+    for (int i = 0; i < 255; ++i) maxHeight = std::max(maxHeight, l.glyphs[i].height);
+    const double lineStep = maxHeight * z + 5 * l.zoom;
+    double baseline = top + maxHeight * z;
+    int widest = 0;
+    bool unmapped = false;
+    RECT client = {0, 0, s.w, s.h};
+    if (guides) {  // the top edge of the text window
+        const int y = top - c.scrollY;
+        for (int x = 0; x < client.right; x += S(8)) s.fill(x, y, S(4), 1, 0xE08A30);
+    }
+    for (const std::vector<int>& line : lines) {
+        double pen = margin;
+        const int base = (int)std::lround(baseline);
+        if (guides) s.fill(0, base - c.scrollY, s.w, 1, l.background == 1 ? 0xA8B8D8 : 0x3A4A6A);
+        for (int item : line) {
+            const int x = (int)std::lround(pen) - c.scrollX;
+            if (item < 0) {  // not in the character table at all
+                const int w = (int)(l.size / 2 * z);
+                if (main) s.frame(x, base - w * 3 / 2 - c.scrollY, w, w * 3 / 2, 0xE04040);
+                pen += w + z;
+                widest = std::max(widest, (int)pen);
+                unmapped = true;
+            } else {
+                const fc::GlyphDesc& g = l.glyphs[item];
+                const fc::Page* page = pageFor(*l.pages, g.shader);
+                const int y = (int)std::lround(baseline - g.top * z);
+                const int w = (int)std::lround(g.imageWidth * z), h = (int)std::lround(g.imageHeight * z);
+                if (page)
+                    stretchGlyph(s, *page, g.s * page->width, g.t * page->height, g.s2 * page->width, g.t2 * page->height,
+                                 x, y - c.scrollY, w, h, colour);
+                if (main && w > 0 && (g_canvas.boxes || (!page && g.imageWidth > 0)))
+                    s.frame(x, y - c.scrollY, w, h, 0x3C8CDC);
+                const int advance = (int)std::lround(g.xSkip * z);
+                if (main) {
+                    c.boxes.push_back({{(int)std::lround(pen), base - (int)(l.size * z),
+                                        (int)std::lround(pen) + std::max(advance, 4), base + (int)(l.size * z / 3)},
+                                       item});
+                }
+                pen += g.xSkip * z;
+                if (w > 0 && h > 0) widest = std::max(widest, x + c.scrollX + w);  // trailing spaces do not scroll
+            }
+        }
+        baseline += lineStep;
+    }
+    if (!main) return;
     c.contentW = widest + margin;
-    c.contentH = baseline + lineHeight;
-    if (unmapped)  // not scrolled sideways, so that it stays readable
-        s.text(margin, baseline + size.size / 2 * z + S(8) - c.scrollY,
+    c.contentH = (int)baseline + S(8);
+    if (unmapped) {  // not scrolled sideways, so that it stays readable
+        s.text(margin, (int)baseline - (int)(maxHeight * z) + S(4) - c.scrollY,
                T(L"Красные рамки — символы, которых нет в выбранной кодировке.",
                  L"Red frames: characters that are not in the selected code page."),
-               g_canvas.background == 1 ? RGB(150, 30, 30) : RGB(240, 120, 120));
+               l.background == 1 ? RGB(150, 30, 30) : RGB(240, 120, 120));
+        c.contentH += S(24);
+    }
+}
+
+void drawSample(Surface& s, Canvas& c, const fc::SizeResult& size) {
+    TextLayout l;
+    l.glyphs = size.glyphs;
+    l.pages = &size.pages;
+    l.zoom = g_canvas.zoom;
+    l.size = size.size;
+    l.background = g_canvas.background;
+    const auto t = g_state.tweaks.find(size.size);
+    if (t != g_state.tweaks.end()) l.scale = t->second.scale / 100.0;
+    drawText(s, c, l, sampleLines(l.glyphs, l.size, l.zoom * l.scale, 0), inkColour(l.background), true, false);
 }
 
 void drawTexture(Surface& s, Canvas& c, const fc::SizeResult& size) {
@@ -309,11 +401,11 @@ void drawTexture(Surface& s, Canvas& c, const fc::SizeResult& size) {
     const int pw = page.width * z, ph = page.height * z;
     for (int y = std::max(0, -oy); y < ph && oy + y < s.h; ++y)
         for (int x = std::max(0, -ox); x < pw && ox + x < s.w; ++x)
-            s.blend(ox + x, oy + y, inkColour(), page.rgba[((size_t)(y / z) * page.width + x / z) * 4 + 3]);
+            s.blend(ox + x, oy + y, inkColour(g_canvas.background), page.rgba[((size_t)(y / z) * page.width + x / z) * 4 + 3]);
     s.frame(ox - 1, oy - 1, pw + 2, ph + 2, 0x909090);
     for (int code = 0; code < 256; ++code) {
         const fc::GlyphDesc& g = size.glyphs[code];
-        if (pageFor(size, g.shader) != &page || g.s2 <= g.s || g.t2 <= g.t) continue;
+        if (pageFor(size.pages, g.shader) != &page || g.s2 <= g.s || g.t2 <= g.t) continue;
         const int x0 = (int)(g.s * pw), y0 = (int)(g.t * ph), x1 = (int)(g.s2 * pw), y1 = (int)(g.t2 * ph);
         c.boxes.push_back({{margin + x0, margin + y0, margin + x1, margin + y1}, code});
         if (g_canvas.boxes) s.frame(ox + x0, oy + y0, x1 - x0, y1 - y0, 0x3C8CDC);
@@ -342,7 +434,7 @@ void paintCanvas(HWND hwnd, Canvas& c) {
     RECT r;
     GetClientRect(hwnd, &r);
     Surface s(hdc, r.right, r.bottom);
-    background(s);
+    background(s, g_canvas.background);
     c.boxes.clear();
     c.contentW = c.contentH = 0;
     if (const fc::SizeResult* size = currentSize()) {
@@ -356,6 +448,178 @@ void paintCanvas(HWND hwnd, Canvas& c) {
     BitBlt(hdc, 0, 0, r.right, r.bottom, s.dc, 0, 0, SRCCOPY);
     EndPaint(hwnd, &ps);
     updateScroll(hwnd, c);
+}
+
+// ================================================================ DAT editor: preview
+void paintEditCanvas(HWND hwnd, Canvas& c) {
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT r;
+    GetClientRect(hwnd, &r);
+    Surface s(hdc, r.right, r.bottom);
+    background(s, g_editBackground);
+    c.boxes.clear();
+    c.contentW = c.contentH = 0;
+    if (g_edit.pages) {
+        TextLayout l;
+        l.glyphs = g_edit.glyphs;
+        l.pages = g_edit.pages;
+        l.zoom = g_editZoom ? g_editZoom : 0.5;
+        l.scale = g_edit.scale;
+        l.size = g_edit.size;
+        l.background = g_editBackground;
+        const auto lines = sampleLines(l.glyphs, l.size, l.zoom * l.scale, std::max((int)r.right - S(24), S(40)));
+        if (g_ghost) {  // the font as it was, underneath
+            TextLayout before = l;
+            before.glyphs = g_edit.base;
+            before.scale = 1;
+            drawText(s, c, before, lines, 0xD04848, false, false);
+        }
+        drawText(s, c, l, lines, inkColour(g_editBackground), true, g_guides);
+        // the selected characters are underlined: the width of the line is their xSkip
+        const int chosen = g_selection.count();
+        if (chosen > 0 && chosen < 32)
+            for (const Box& b : c.boxes)
+                if (g_selection.on[b.code]) {
+                    const int w = (int)std::lround(g_edit.glyphs[b.code].xSkip * l.zoom * l.scale);
+                    const int y = b.r.top + (int)(l.size * l.zoom * l.scale) + S(3);
+                    s.fill(b.r.left - c.scrollX, y - c.scrollY, std::max(w - 1, 1), S(2), 0x3C8CDC);
+                }
+    } else {
+        RECT area = {S(12), S(12), r.right - S(12), r.bottom - S(12)};
+        SelectObject(s.dc, g_uiFont);
+        SetBkMode(s.dc, TRANSPARENT);
+        SetTextColor(s.dc, g_editBackground == 1 ? RGB(30, 30, 30) : RGB(220, 220, 220));
+        DrawTextW(s.dc, g_edit.empty, -1, &area, DT_WORDBREAK | DT_NOPREFIX);
+        GdiFlush();
+    }
+    BitBlt(hdc, 0, 0, r.right, r.bottom, s.dc, 0, 0, SRCCOPY);
+    EndPaint(hwnd, &ps);
+    updateScroll(hwnd, c);
+}
+
+// ================================================================ DAT editor: glyphs
+struct EditGrid {
+    int anchor = 'A';
+};
+
+void paintEditGrid(HWND hwnd) {
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT r;
+    GetClientRect(hwnd, &r);
+    Surface s(hdc, r.right, r.bottom);
+    s.fill(0, 0, r.right, r.bottom, 0xF0F0F0);
+    const Cells c = cellsFor(hwnd);
+    wchar_t buf[16];
+    for (int i = 0; i < 16; ++i) {
+        swprintf(buf, 16, L"_%X", i);
+        s.text(c.headW + i * c.cw + c.cw / 2 - S(7), S(2), buf, RGB(90, 90, 90));
+        swprintf(buf, 16, L"%X_", i);
+        s.text(S(6), c.headH + i * c.ch + c.ch / 2 - S(8), buf, RGB(90, 90, 90));
+    }
+    int maxHeight = 1;
+    if (g_edit.pages)
+        for (int i = 0; i < 255; ++i) maxHeight = std::max(maxHeight, g_edit.glyphs[i].height);
+    const double z = c.ch * 0.62 / maxHeight;
+    for (int code = 0; code < 256; ++code) {
+        const int x = c.headW + (code % 16) * c.cw, y = c.headH + (code / 16) * c.ch;
+        const bool on = g_selection.on[code];
+        uint32_t bg = on ? 0xBBD8FF : 0xFFFFFF;
+        if (g_edit.pages && g_edit.corrected[code]) bg = on ? 0xC8D8A0 : 0xFFE58A;
+        s.fill(x, y, c.cw, c.ch, bg);
+        s.frame(x, y, c.cw + 1, c.ch + 1, 0xC0C0C0);
+        if (!g_edit.pages) continue;
+        // every glyph stands on the same line, so that a wrong height is seen at once
+        const int baseline = y + c.ch * 74 / 100;
+        s.fill(x + 2, baseline, c.cw - 3, 1, on ? 0x80A8E0 : 0xD0D8E8);
+        const fc::GlyphDesc& g = g_edit.glyphs[code];
+        const fc::Page* page = pageFor(*g_edit.pages, g.shader);
+        if (!page) continue;
+        const int w = (int)std::lround(g.imageWidth * z), h = (int)std::lround(g.imageHeight * z);
+        s.clip = {x + 1, y + 1, x + c.cw, y + c.ch};
+        stretchGlyph(s, *page, g.s * page->width, g.t * page->height, g.s2 * page->width, g.t2 * page->height,
+                     x + std::max((c.cw - w) / 2, 1), (int)std::lround(baseline - g.top * z), w, h, 0x101010);
+        s.clip = {0, 0, 1 << 30, 1 << 30};
+    }
+    const int p = g_selection.primary;
+    const int x = c.headW + (p % 16) * c.cw, y = c.headH + (p / 16) * c.ch;
+    const uint32_t mark = GetFocus() == hwnd ? 0x0066CC : 0x555555;
+    s.frame(x, y, c.cw + 1, c.ch + 1, mark);
+    s.frame(x + 1, y + 1, c.cw - 1, c.ch - 1, mark);
+    BitBlt(hdc, 0, 0, r.right, r.bottom, s.dc, 0, 0, SRCCOPY);
+    EndPaint(hwnd, &ps);
+}
+
+// Click: one cell; Ctrl adds or removes; Shift selects the rectangle from the previous cell.
+void pick(HWND hwnd, EditGrid& g, int code, bool ctrl, bool shift) {
+    code = std::min(std::max(code, 0), 255);
+    if (shift) {
+        if (!ctrl) std::fill(std::begin(g_selection.on), std::end(g_selection.on), false);
+        const int r0 = std::min(g.anchor / 16, code / 16), r1 = std::max(g.anchor / 16, code / 16);
+        const int c0 = std::min(g.anchor % 16, code % 16), c1 = std::max(g.anchor % 16, code % 16);
+        for (int row = r0; row <= r1; ++row)
+            for (int col = c0; col <= c1; ++col) g_selection.on[row * 16 + col] = true;
+    } else if (ctrl) {
+        g_selection.on[code] = !g_selection.on[code];
+        g.anchor = code;
+    } else {
+        std::fill(std::begin(g_selection.on), std::end(g_selection.on), false);
+        g_selection.on[code] = true;
+        g.anchor = code;
+    }
+    g_selection.primary = code;
+    InvalidateRect(hwnd, nullptr, FALSE);
+    SendMessageW(GetParent(hwnd), WM_EDIT_SELECT, 0, 0);
+}
+
+// A whole row or column, or everything (-1 means any).
+void pickLine(HWND hwnd, int row, int column, bool ctrl) {
+    if (!ctrl) std::fill(std::begin(g_selection.on), std::end(g_selection.on), false);
+    for (int code = 0; code < 256; ++code)
+        if ((row < 0 || code / 16 == row) && (column < 0 || code % 16 == column)) g_selection.on[code] = true;
+    g_selection.primary = (row < 0 ? 0 : row) * 16 + (column < 0 ? 0 : column);
+    InvalidateRect(hwnd, nullptr, FALSE);
+    SendMessageW(GetParent(hwnd), WM_EDIT_SELECT, 0, 0);
+}
+
+LRESULT CALLBACK editGridProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    EditGrid* g = (EditGrid*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+        case WM_NCCREATE:
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR) new EditGrid);
+            break;
+        case WM_NCDESTROY:
+            delete g;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            break;
+        case WM_PAINT: paintEditGrid(hwnd); return 0;
+        case WM_ERASEBKGND: return 1;
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS: InvalidateRect(hwnd, nullptr, FALSE); break;
+        case WM_GETDLGCODE: return DLGC_WANTARROWS;
+        case WM_LBUTTONDOWN: {
+            SetFocus(hwnd);
+            const Cells c = cellsFor(hwnd);
+            const int px = GET_X_LPARAM(lp), py = GET_Y_LPARAM(lp);
+            const int cx = px < c.headW ? -1 : (px - c.headW) / c.cw, cy = py < c.headH ? -1 : (py - c.headH) / c.ch;
+            const bool ctrl = wp & MK_CONTROL, shift = wp & MK_SHIFT;
+            if (cx >= 16 || cy >= 16) return 0;
+            if (cx < 0 || cy < 0) pickLine(hwnd, cy, cx, ctrl);
+            else pick(hwnd, *g, cy * 16 + cx, ctrl, shift);
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            const bool shift = GetKeyState(VK_SHIFT) < 0;
+            if (wp == 'A' && GetKeyState(VK_CONTROL) < 0) pickLine(hwnd, -1, -1, false);
+            else if (wp == VK_LEFT) pick(hwnd, *g, g_selection.primary - 1, false, shift);
+            else if (wp == VK_RIGHT) pick(hwnd, *g, g_selection.primary + 1, false, shift);
+            else if (wp == VK_UP) pick(hwnd, *g, g_selection.primary - 16, false, shift);
+            else if (wp == VK_DOWN) pick(hwnd, *g, g_selection.primary + 16, false, shift);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 void onScroll(HWND hwnd, Canvas& c, int bar, int request) {
@@ -385,7 +649,10 @@ LRESULT CALLBACK canvasProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             delete c;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             break;
-        case WM_PAINT: paintCanvas(hwnd, *c); return 0;
+        case WM_PAINT:
+            if (GetDlgCtrlID(hwnd) == IDC_ED_CANVAS) paintEditCanvas(hwnd, *c);
+            else paintCanvas(hwnd, *c);
+            return 0;
         case WM_ERASEBKGND: return 1;
         case WM_SIZE: InvalidateRect(hwnd, nullptr, FALSE); break;
         case WM_HSCROLL: onScroll(hwnd, *c, SB_HORZ, LOWORD(wp)); return 0;
@@ -397,8 +664,22 @@ LRESULT CALLBACK canvasProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        case WM_LBUTTONDOWN: SetFocus(hwnd); return 0;
+        case WM_LBUTTONDOWN:
+            SetFocus(hwnd);
+            if (GetDlgCtrlID(hwnd) == IDC_ED_CANVAS) {  // a click on a letter selects its glyph
+                const POINT p = {GET_X_LPARAM(lp) + c->scrollX, GET_Y_LPARAM(lp) + c->scrollY};
+                for (const Box& b : c->boxes)
+                    if (PtInRect(&b.r, p)) {
+                        if (!(wp & MK_CONTROL)) std::fill(std::begin(g_selection.on), std::end(g_selection.on), false);
+                        g_selection.on[b.code] = true;
+                        g_selection.primary = b.code;
+                        SendMessageW(GetParent(hwnd), WM_EDIT_SELECT, 0, 0);
+                        break;
+                    }
+            }
+            return 0;
         case WM_MOUSEMOVE: {
+            if (GetDlgCtrlID(hwnd) == IDC_ED_CANVAS) return 0;
             const POINT p = {GET_X_LPARAM(lp) + c->scrollX, GET_Y_LPARAM(lp) + c->scrollY};
             int code = -1;
             for (const Box& b : c->boxes)
@@ -429,5 +710,10 @@ void registerViews() {
     RegisterClassW(&wc);
     wc.lpfnWndProc = canvasProc;
     wc.lpszClassName = kCanvasClass;
+    RegisterClassW(&wc);
+    wc.lpszClassName = kEditCanvasClass;
+    RegisterClassW(&wc);
+    wc.lpfnWndProc = editGridProc;
+    wc.lpszClassName = kEditGridClass;
     RegisterClassW(&wc);
 }

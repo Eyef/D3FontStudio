@@ -152,6 +152,14 @@ bool writeFile(const std::string& path, const std::vector<uint8_t>& data) {
     return ok;
 }
 
+bool replaceFile(const std::string& from, const std::string& to) {
+#ifdef _WIN32
+    return MoveFileExW(widen(from).c_str(), widen(to).c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    return rename(from.c_str(), to.c_str()) == 0;
+#endif
+}
+
 // ---------------------------------------------------------------- code pages
 #include "codepages.inc"
 

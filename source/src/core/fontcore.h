@@ -37,6 +37,7 @@ FILE* openFile(const std::string& path, const char* mode);
 bool makeDirs(const std::string& path);
 bool readFile(const std::string& path, std::vector<uint8_t>& data);
 bool writeFile(const std::string& path, const std::vector<uint8_t>& data);
+bool replaceFile(const std::string& from, const std::string& to);  // "from" takes the place of "to"
 std::string joinPath(const std::string& a, const std::string& b);
 std::string nativePath(std::string path);  // for messages: "\" on Windows
 
