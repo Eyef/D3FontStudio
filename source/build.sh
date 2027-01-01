@@ -21,7 +21,7 @@ rm -f $OUT/libfreetype.a; ${CROSS}ar rcs $OUT/libfreetype.a $OUT/ft/*.o
 
 CXX="${CROSS}g++"
 FLAGS="-std=c++17 -O2 -Wall -Wextra -finput-charset=UTF-8 -I$FT/include -DUNICODE -D_UNICODE"
-CORE="src/core/files.cpp src/core/fontcore.cpp src/core/output.cpp"
+CORE="src/core/files.cpp src/core/fontcore.cpp src/core/metrics.cpp src/core/output.cpp"
 $CXX $FLAGS -static -s $CORE src/cli/main.cpp $OUT/libfreetype.a -lshell32 -o bin/ExportUnicodeFontToDoom3.exe
 if [ -f src/gui/main.cpp ]; then
   ${CROSS}windres src/gui/app.rc -I src/gui -O coff -o $OUT/app.res
